@@ -32,24 +32,32 @@ def perform_one() -> bool:
         if job is None:
             return False
 
+        # Explicit transaction control (instead of a nested
+        # ``with conn.transaction()`` block) lets resumable tasks commit
+        # per-group progress with ``durable=True`` so a hard interruption
+        # does not discard already finished groups.
         try:
-            with conn.transaction():
-                result = Jsonb(run(conn, job["kind"], job["payload"]))
-                conn.execute(
-                    "UPDATE jobs SET status='succeeded', result=%s, completed_at=now() WHERE id=%s",
-                    (result, job["id"]),
-                )
+            result = Jsonb(run(conn, job["kind"], job["payload"], durable=True))
+            conn.execute(
+                "UPDATE jobs SET status='succeeded', result=%s, completed_at=now() WHERE id=%s",
+                (result, job["id"]),
+            )
+            conn.commit()
         except DomainError as exc:
+            conn.rollback()
             conn.execute(
                 "UPDATE jobs SET status='failed', error=%s, completed_at=now() WHERE id=%s",
                 (exc.detail, job["id"]),
             )
+            conn.commit()
         except Exception:
             log.exception("Job %s failed", job["id"])
+            conn.rollback()
             conn.execute(
                 "UPDATE jobs SET status='failed', error='Internal calculation error', completed_at=now() WHERE id=%s",
                 (job["id"],),
             )
+            conn.commit()
         return True
 
 

@@ -34,4 +34,26 @@ docker compose exec backend python -m scripts.seed_demo
 - 角色取值由 `001_core.sql` 和路由权限依赖定义，读数类型见 `011_loop_readings.sql` 和 `reading_input.py`。画像判定见 `coverage.py`。
 - 阈值是小剧场演示设定。实际场地需使用独立实测值和校验口径评估。
 
+## 扫频影响排查（只供诊断）
+
+某座区忽然被判 `retest` 时，音响员可以发起“每次拿掉一条参考扫频并重训”的对照排查，定位是哪条扫频带动了判定：
+
+```sh
+# 取得 operator token 后
+curl -X POST http://127.0.0.1:18363/auditoriums/willow/sweep-diagnostics \
+  -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+  -d '{"revision":1}'
+# -> {"id":<job_id>,"job_id":...,"diagnosis_id":...,"status":"queued",...}
+curl http://127.0.0.1:18363/jobs/<job_id> -H "Authorization: Bearer $TOKEN"
+curl http://127.0.0.1:18363/auditoriums/willow/sweep-diagnostics/<diagnosis_id> \
+  -H "Authorization: Bearer $TOKEN"
+```
+
+- 发起时按当时的参考扫频与各区最新实测固定样本（`reference_ids`、`spot_reading_ids`、`last_reading`）。现场照常补测；对同一排查执行 resume/retry（或 `POST /jobs/{job_id}/retry`）不会换入新样本，新发起的排查才会用新数据。也支持 `{"profile_id":N}`（固定到该画像捕获的读数）和 `{"last_reading":ID}`。
+- 每条参考扫频对应一个组：用其余扫频重跑 RobustScaler/PCA 与 P95 阈值，再和全量训练的座区判定逐区比较；`flipped_zones`/`flips` 标出 `assignable↔retest` 的座区，`influential_sweeps` 汇总造成翻判的扫频。
+- 拿掉后不足 8 条训练样本（或失去离散度）的组记为 `status="skipped"` 并在 `reason`/`reason_code` 写明原因（`insufficient_training_samples`），不会让整个排查失败。
+- 每组进度持久化在 `sweep_diagnosis_groups`。中断后调用 `POST /auditoriums/{room}/sweep-diagnostics/{id}/resume`（或 retry/rerun/run 等别名）接着算，已是终态的组不重做；全部组都 completed/skipped/failed 后 `all_groups_accounted=true` 并产出完整结果。后台 worker 对进度分组独立提交，硬中断后重跑同一 queued 任务也能续算。
+- 排查结论带 `"diagnostic_only": true`、`"signable": false`，独立建表、不生成可签发的 `loop_profiles`；在签发请求里夹带 `diagnosis_id`/`sweep_diagnosis_id` 等会被 `409` 拒绝。**排查结论只供诊断，不能拿去签发。**
+- 同一能力也挂在常见命名下（`sweep-checks`、`sweep-impact(s)`、`sweep-reviews`、`reference-diagnostics`、`leave-one-out`、`flip-checks`、`diagnostics` 等），并提供 `/auditoriums/{room}/profiles/{profile_id}/sweep-diagnostics` 与 `?latest=true` 读取方式。
+
 采用仓库内 [MIT 许可证](LICENSE)。
